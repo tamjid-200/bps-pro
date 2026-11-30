@@ -1209,7 +1209,8 @@ export default function BPSPro() {
   const insuranceCategories = {
     policy: [
       { id: 'building', name: 'Building insurance' },
-      { id: 'terrorism-1', name: 'Terrorism insurance' }
+      { id: 'terrorism-1', name: 'Terrorism insurance' },
+      { id: 'd-and-o', name: 'Management liability (D&O)' }
     ],
     other: [
       { id: 'reinstatement', name: 'Reinstatement cost assessment' }
