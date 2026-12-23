@@ -31,6 +31,8 @@ const SECTION_LABELS: Record<string, string> = {
   units: 'Units',
   correspondence: 'Correspondence',
   insuranceCover: 'Insurance cover dates',
+  setups: 'Set-up and due dates',
+  plannerLinks: 'Planner reminders',
 };
 
 // Area names for uploaded files, by the first part of their section key

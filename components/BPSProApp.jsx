@@ -1,9 +1,9 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { supabase } from '../lib/supabase';
 import ToastStack from './ToastStack';
 import { computeAlerts } from '../lib/bps-context';
 import { analyzeInsuranceFile } from '../lib/ai-client';
-import { fetchPlannerStatus, connectMicrosoft, disconnectMicrosoft } from '../lib/planner-client';
+import { fetchPlannerStatus, connectMicrosoft, disconnectMicrosoft, plannerReminder } from '../lib/planner-client';
 import PlannerStatus from './PlannerStatus';
 import { Building, Home, FileText, Zap, Shield, MapPin, Users, Settings, Plus, Upload, Calendar, AlertCircle, CheckCircle, Edit2, Trash2, Download, X, Info, Menu, Wrench, MessageSquare, DoorOpen, Mail, Search, RefreshCw, ChevronDown, GraduationCap, Eye, EyeOff, History, Paperclip, Bell } from 'lucide-react';
 
@@ -230,6 +230,10 @@ export default function BPSPro() {
   const [plannerItems, setPlannerItems] = useState({});
   const [plannerConnected, setPlannerConnected] = useState(null); // null = not checked yet
   const [plannerNotice, setPlannerNotice] = useState('');
+  const [plannerPeople, setPlannerPeople] = useState([]); // team members a Planner reminder can be assigned to
+  const [reminderAssignee, setReminderAssignee] = useState(''); // chosen in the set-up form; '' = no reminder
+  const [reminderNotice, setReminderNotice] = useState('');
+  const blockDataRef = useRef({});
   const [currentEmail, setCurrentEmail] = useState('');
   const [isAdmin, setIsAdmin] = useState(false); // Admin role, read from app_roles
   const [plannerRefreshing, setPlannerRefreshing] = useState(false);
@@ -613,6 +617,182 @@ export default function BPSPro() {
 
   const alerts = useMemo(() => computeAlerts(visibleBlocks, blockData), [visibleBlocks, blockData]);
 
+  // Always the latest block data, for work that finishes after a network call
+  blockDataRef.current = blockData;
+
+  // ----- Planner reminders for due dates -----
+  // BPS Pro keeps the record. Planner carries a task that reminds the person chosen in the set-up form.
+
+  const ukDate = (s) =>
+    new Date(`${String(s).slice(0, 10)}T00:00:00`).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+
+  // The section and item a set-up key belongs to, e.g. "insurance-building"
+  const setupLabel = (key) => {
+    const parts = String(key).split('-');
+    const section = parts[0];
+    const itemId = parts.slice(1).join('-');
+    if (section === 'hs') {
+      const parent = hsItems.find((h) => itemId.startsWith(h.id + '-'));
+      const subId = parent ? itemId.substring(parent.id.length + 1) : itemId;
+      const sub = parent?.subItems?.find((s) => s.id === subId);
+      return { section, sectionName: 'H&S', itemName: parent ? `${parent.name}: ${sub?.name || subId}` : itemId };
+    }
+    if (section === 'utilities') {
+      const item = utilityItems.find((u) => u.id === itemId);
+      return { section, sectionName: 'Utilities', itemName: item?.fullName || item?.name || itemId };
+    }
+    if (section === 'insurance') {
+      const item = [...insuranceCategories.policy, ...insuranceCategories.other].find((i) => i.id === itemId);
+      return { section, sectionName: 'Insurance', itemName: item?.name || itemId, isPolicy: insuranceCategories.policy.some((i) => i.id === itemId) };
+    }
+    if (section === 'documents') {
+      const item = documentCategories.flatMap((c) => c.items).find((d) => d.id === itemId);
+      return { section, sectionName: 'Documents', itemName: item?.name || itemId };
+    }
+    return { section, sectionName: 'BPS Pro', itemName: itemId };
+  };
+
+  // The Planner task's title and due date. Insurance is flagged 30 days early, never in the past.
+  const reminderDetails = (key, nextDue) => {
+    const { section, sectionName, itemName, isPolicy } = setupLabel(key);
+    if (section !== 'insurance') {
+      return { title: `${sectionName}: ${itemName} (due ${ukDate(nextDue)})`, dueDate: nextDue };
+    }
+    const early = new Date(`${nextDue}T00:00:00`);
+    early.setDate(early.getDate() - 30);
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const due = early < today ? today : early;
+    const ymd = `${due.getFullYear()}-${String(due.getMonth() + 1).padStart(2, '0')}-${String(due.getDate()).padStart(2, '0')}`;
+    return {
+      title: isPolicy ? `Renew ${itemName} (cover ends ${ukDate(nextDue)})` : `Insurance: ${itemName} (due ${ukDate(nextDue)})`,
+      dueDate: ymd,
+    };
+  };
+
+  // Adds, updates or removes the Planner task for one item after its set-up is saved
+  const applyPlannerReminder = async (blockId, key, nextDue, assigneeId, dataNow) => {
+    const link = dataNow[blockId]?.plannerLinks?.[key];
+    if (!assigneeId && !link) return;
+    const block = blocks.find((b) => b.id === blockId);
+    if (!block) return;
+    try {
+      let newLink = null;
+      let message = '';
+      if (!assigneeId) {
+        const r = await plannerReminder('remove', { blockId, key, taskId: link.taskId });
+        message = r.removed ? 'Planner reminder removed.' : 'Planner reminder turned off.';
+      } else {
+        const { title, dueDate } = reminderDetails(key, nextDue);
+        const r = await plannerReminder('upsert', {
+          block: { id: block.id, name: block.name, shortName: block.shortName },
+          key,
+          title,
+          dueDate,
+          assigneeUserId: assigneeId,
+          taskId: link?.taskId || null,
+        });
+        newLink = {
+          taskId: r.taskId,
+          planId: r.planId,
+          planTitle: r.planTitle || link?.planTitle || '',
+          title,
+          dueDate,
+          assigneeUserId: assigneeId,
+          assigneeEmail: r.assigneeEmail || '',
+          done: false,
+          updatedAt: new Date().toISOString(),
+        };
+        message = `${r.created ? 'Added to' : 'Updated in'} Planner for ${r.assigneeEmail || 'the chosen person'}, due ${ukDate(dueDate)}.`;
+      }
+      const latest = blockDataRef.current?.[blockId] ? blockDataRef.current : dataNow;
+      const links = { ...(latest[blockId]?.plannerLinks || {}) };
+      if (newLink) links[key] = newLink;
+      else delete links[key];
+      const next = { ...latest, [blockId]: { ...latest[blockId], plannerLinks: links } };
+      setBlockData(next);
+      await window.storage.set('bps_pro_block_data', JSON.stringify(next));
+      setReminderNotice(message);
+    } catch (err) {
+      setReminderNotice(`Saved in BPS Pro, but the Planner reminder was not updated. ${err.message || ''}`);
+    }
+  };
+
+  // Marks reminders that were completed (or deleted) in Planner. Runs after each Planner check.
+  const syncReminderStatus = async () => {
+    const data = blockDataRef.current || {};
+    const open = [];
+    visibleBlocks.forEach((b) => {
+      Object.entries(data[b.id]?.plannerLinks || {}).forEach(([key, l]) => {
+        if (l?.taskId && !l.done && !l.missing) open.push({ blockId: b.id, key, taskId: l.taskId });
+      });
+    });
+    if (open.length === 0) return;
+    try {
+      const { tasks } = await plannerReminder('status', { taskIds: open.map((o) => o.taskId) });
+      const latest = blockDataRef.current || {};
+      const next = { ...latest };
+      let changed = false;
+      open.forEach(({ blockId, key, taskId }) => {
+        const t = tasks?.[taskId];
+        const link = next[blockId]?.plannerLinks?.[key];
+        if (!t || !link || link.taskId !== taskId) return;
+        let patch = null;
+        if (t.state === 'found' && t.done) patch = { done: true, completedAt: t.completedAt || new Date().toISOString() };
+        else if (t.state === 'missing') patch = { missing: true };
+        if (!patch) return;
+        next[blockId] = { ...next[blockId], plannerLinks: { ...next[blockId].plannerLinks, [key]: { ...link, ...patch } } };
+        changed = true;
+      });
+      if (!changed) return;
+      setBlockData(next);
+      await window.storage.setSilent('bps_pro_block_data', JSON.stringify(next));
+    } catch (err) {
+      console.warn('Planner reminder status:', err.message);
+    }
+  };
+
+  // The line shown on an item's page
+  const renderPlannerReminder = (key) => {
+    const link = blockData[selectedBlock]?.plannerLinks?.[key];
+    let text = 'Not set. Choose a person under "Edit set-up".';
+    let tone = 'text-slate-500';
+    if (link?.missing) {
+      text = 'The task was deleted in Planner. Save the set-up again to add a new one.';
+      tone = 'text-amber-700';
+    } else if (link?.done) {
+      text = `Completed in Planner${link.completedAt ? ` on ${ukDate(link.completedAt)}` : ''}${link.assigneeEmail ? ` (${link.assigneeEmail})` : ''}. Update the dates here for the next one.`;
+      tone = 'text-green-700';
+    } else if (link) {
+      text = `${link.assigneeEmail || 'Assigned'}, task due ${ukDate(link.dueDate)}`;
+      tone = 'text-slate-700';
+    }
+    return (
+      <div><span className="font-medium text-slate-900">Planner reminder:</span> <span className={tone}>{text}</span></div>
+    );
+  };
+
+  // Team members a reminder can be assigned to (those who have connected Microsoft 365)
+  useEffect(() => {
+    if (plannerConnected !== true) return;
+    plannerReminder('assignees')
+      .then((r) => setPlannerPeople(r.people || []))
+      .catch(() => {});
+  }, [plannerConnected, currentUserId]);
+
+  // When the set-up form opens: keep the person already chosen, otherwise suggest yourself
+  useEffect(() => {
+    if (!(showModal && modalType === 'setup' && currentSetupKey)) return;
+    const link = blockData[selectedBlock]?.plannerLinks?.[currentSetupKey];
+    setReminderAssignee(link && !link.missing ? link.assigneeUserId : plannerConnected === true ? currentUserId : '');
+  }, [showModal, modalType, currentSetupKey]);
+
+  useEffect(() => {
+    if (!reminderNotice) return;
+    const timer = setTimeout(() => setReminderNotice(''), 9000);
+    return () => clearTimeout(timer);
+  }, [reminderNotice]);
+
   // Shows a short message when Microsoft's sign-in page sends the user back to the app
   useEffect(() => {
     const result = new URLSearchParams(window.location.search).get('microsoft');
@@ -634,6 +814,7 @@ export default function BPSPro() {
         setPlannerConnected(connected);
         setPlannerStatus(status);
         setPlannerItems(items);
+        if (connected) syncReminderStatus();
       })
       .catch((err) => setPlannerNotice(err.message || 'Could not refresh Planner'))
       .finally(() => setPlannerRefreshing(false));
@@ -652,6 +833,7 @@ export default function BPSPro() {
           setPlannerConnected(connected);
           setPlannerStatus(status);
           setPlannerItems(items);
+          if (connected) syncReminderStatus();
         })
         .catch((err) => console.error('Planner status:', err));
     check();
@@ -2711,6 +2893,7 @@ export default function BPSPro() {
                     <div><span className="font-medium text-slate-900">Frequency:</span> {isSetUp ? <span className="text-slate-700">{setup.frequency}</span> : <span className="text-slate-500">[set-up required]</span>}</div>
                     <div><span className="font-medium text-slate-900">Last completed:</span> {isSetUp && setup.lastCompleted ? <span className="text-slate-700">{new Date(setup.lastCompleted).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</span> : <span className="text-slate-500">{isSetUp ? 'Not completed yet' : '[set-up required]'}</span>}</div>
                     <div><span className="font-medium text-slate-900">Next due by:</span> {isSetUp ? <span className="text-slate-700">{new Date(setup.nextDue).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</span> : <span className="text-slate-500">[set-up required]</span>}</div>
+                    {renderPlannerReminder(setupKey)}
                     <div><span className="font-medium text-slate-900">Assigned to:</span> {isSetUp ? <span className="text-slate-700">{setup.assignedTo || 'Unassigned'}</span> : <span className="text-slate-500">[set-up required]</span>}</div>
                     <div className="flex items-center gap-2">
                       <span className="font-medium text-slate-900">Auto-chase:</span>
@@ -2851,6 +3034,7 @@ export default function BPSPro() {
                     <div><span className="font-medium text-slate-900">Frequency:</span> {isSetUp ? <span className="text-slate-700">{setup.frequency}</span> : <span className="text-slate-500">[set-up required]</span>}</div>
                     <div><span className="font-medium text-slate-900">Last completed:</span> {isSetUp && setup.lastCompleted ? <span className="text-slate-700">{new Date(setup.lastCompleted).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</span> : <span className="text-slate-500">{isSetUp ? 'Not completed yet' : '[set-up required]'}</span>}</div>
                     <div><span className="font-medium text-slate-900">Next due by:</span> {isSetUp ? <span className="text-slate-700">{new Date(setup.nextDue).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</span> : <span className="text-slate-500">[set-up required]</span>}</div>
+                    {renderPlannerReminder(setupKey)}
                     <div><span className="font-medium text-slate-900">Assigned to:</span> {isSetUp ? <span className="text-slate-700">{setup.assignedTo || 'Unassigned'}</span> : <span className="text-slate-500">[set-up required]</span>}</div>
                     <div className="flex items-center gap-2">
                       <span className="font-medium text-slate-900">Auto-chase:</span>
@@ -2983,6 +3167,7 @@ export default function BPSPro() {
                         <RefreshCw className="w-3 h-3" />
                       </button>
                     </div>
+                    {renderPlannerReminder(setupKey)}
                   </div>
 
                   <button 
@@ -3204,6 +3389,7 @@ export default function BPSPro() {
                     <div><span className="font-medium text-slate-900">Frequency:</span> {isSetUp ? <span className="text-slate-700">{setup.frequency}</span> : <span className="text-slate-500">[set-up required]</span>}</div>
                     <div><span className="font-medium text-slate-900">Last completed:</span> {isSetUp && setup.lastCompleted ? <span className="text-slate-700">{new Date(setup.lastCompleted).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</span> : <span className="text-slate-500">{isSetUp ? 'Not completed yet' : '[set-up required]'}</span>}</div>
                     <div><span className="font-medium text-slate-900">Next due by:</span> {isSetUp ? <span className="text-slate-700">{new Date(setup.nextDue).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</span> : <span className="text-slate-500">[set-up required]</span>}</div>
+                    {renderPlannerReminder(setupKey)}
                   </div>
 
                   <div className={`${isSetUp ? '' : 'border-2 border-red-300'} rounded-lg ${isSetUp ? '' : 'p-4 md:p-6'} inline-block`}>
@@ -4735,6 +4921,34 @@ export default function BPSPro() {
                   <option>30 days before</option>
                 </select>
               </div>
+              <div>
+                <label className="block text-sm font-medium text-slate-900 mb-1">Planner reminder</label>
+                {plannerConnected === true ? (
+                  <>
+                    <select
+                      value={reminderAssignee}
+                      onChange={(e) => setReminderAssignee(e.target.value)}
+                      className="w-full border rounded-lg px-3 py-2.5 text-sm text-slate-900"
+                    >
+                      <option value="">No Planner reminder</option>
+                      {!plannerPeople.some((p) => p.userId === currentUserId) && currentUserId && (
+                        <option value={currentUserId}>Me ({currentEmail})</option>
+                      )}
+                      {plannerPeople.map((p) => (
+                        <option key={p.userId} value={p.userId} disabled={!p.canAssign && p.userId !== currentUserId}>
+                          {p.userId === currentUserId ? `Me (${p.email})` : p.email}
+                          {!p.canAssign && p.userId !== currentUserId ? ' (not connected to Microsoft 365)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-xs text-slate-500 mt-1">
+                      Adds a task for this person to the block's plan in Planner. The record and dates stay in BPS Pro.
+                    </p>
+                  </>
+                ) : (
+                  <p className="text-sm text-slate-500">Connect Microsoft 365 on the Home page to send a reminder to Planner.</p>
+                )}
+              </div>
             </div>
             <div className="flex flex-col sm:flex-row gap-3 mt-6">
               <button 
@@ -4783,6 +4997,9 @@ export default function BPSPro() {
                   
                   setBlockData(updatedBlockData);
                   await window.storage.set('bps_pro_block_data', JSON.stringify(updatedBlockData));
+
+                  // Planner reminder for this due date (runs after the form closes)
+                  applyPlannerReminder(selectedBlock, currentSetupKey, setupForm.nextDue, reminderAssignee, updatedBlockData);
                   
                   setShowModal(false);
                   setSetupForm({
@@ -6690,6 +6907,13 @@ export default function BPSPro() {
         </div>
       )}
 
+      {reminderNotice && (
+        <div className="fixed bottom-4 inset-x-4 z-[60] flex justify-center pointer-events-none">
+          <div role="status" className="bg-slate-900 text-white text-sm px-4 py-2.5 rounded-lg shadow-lg max-w-xl bps-enter">
+            {reminderNotice}
+          </div>
+        </div>
+      )}
       <ToastStack alerts={alerts} />
       
     </div>

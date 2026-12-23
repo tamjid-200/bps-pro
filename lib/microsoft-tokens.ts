@@ -9,7 +9,8 @@ import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, 
 import { createClient } from '@supabase/supabase-js';
 
 export const MS_REDIRECT_URI = 'https://bps-pro.vercel.app/api/microsoft/callback';
-export const MS_SCOPES = 'offline_access User.Read Tasks.Read';
+// Tasks.ReadWrite lets the app add due-date reminders to Planner as well as read tasks
+export const MS_SCOPES = 'offline_access User.Read Tasks.ReadWrite';
 
 const LOGIN = 'https://login.microsoftonline.com';
 const STATE_MS = 10 * 60 * 1000; // a sign-in must finish within 10 minutes
@@ -169,4 +170,41 @@ export async function userMicrosoftToken(userId: string): Promise<UserToken> {
   }
   if (r.json.refresh_token) await saveConnection(userId, r.json.refresh_token);
   return { connected: true, token: r.json.access_token as string };
+}
+
+// ---------- who the person is in Microsoft 365 ----------
+// Planner needs a person's Microsoft id to assign a task to them. It is stored next to
+// their connection the first time it is needed.
+
+export type MicrosoftIdentity = { msUserId: string | null; msEmail: string | null };
+
+export async function readMicrosoftIdentity(userId: string): Promise<MicrosoftIdentity> {
+  const { data } = await adminDb()
+    .from('microsoft_connections')
+    .select('ms_user_id, ms_email')
+    .eq('user_id', userId)
+    .maybeSingle();
+  return { msUserId: data?.ms_user_id ?? null, msEmail: data?.ms_email ?? null };
+}
+
+// Asks Microsoft who this token belongs to and saves it. Never throws.
+export async function saveMicrosoftIdentity(userId: string, accessToken: string): Promise<MicrosoftIdentity> {
+  try {
+    const res = await fetch('https://graph.microsoft.com/v1.0/me?$select=id,mail,userPrincipalName', {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return { msUserId: null, msEmail: null };
+    const me: any = await res.json();
+    const identity = { msUserId: me.id ?? null, msEmail: me.mail ?? me.userPrincipalName ?? null };
+    if (identity.msUserId) {
+      await adminDb()
+        .from('microsoft_connections')
+        .update({ ms_user_id: identity.msUserId, ms_email: identity.msEmail })
+        .eq('user_id', userId);
+    }
+    return identity;
+  } catch {
+    return { msUserId: null, msEmail: null };
+  }
 }
